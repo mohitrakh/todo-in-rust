@@ -9,7 +9,7 @@ use chrono::format;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::utils::jwt::{self, Claims, generate_token};
+use crate::utils::{error::ApiError, jwt::{self, Claims, generate_token}};
 
 #[derive(Deserialize)]
 pub struct AuthRequest {
@@ -20,12 +20,9 @@ pub struct AuthRequest {
 pub async fn register(
     State(state): State<PgPool>,
     Json(payload): Json<AuthRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
     let hashed_password = hash(payload.password, DEFAULT_COST).map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to hash password".into(),
-        )
+        ApiError::InternServerError
     })?;
 
     // 2. Insert into DB
@@ -39,14 +36,11 @@ pub async fn register(
     .map_err(|e| {
         if let Some(db_err) = e.as_database_error() {
             if db_err.code() == Some("23505".into()) {
-                return (StatusCode::CONFLICT, "Username already exists".into());
+                return ApiError::Conflict("Username already exists".into());
             }
         }
 
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Database error: {}", e),
-        )
+        ApiError::InternServerError
     })?;
 
     Ok(StatusCode::CREATED)
@@ -55,20 +49,14 @@ pub async fn register(
 pub async fn login(
     State(state): State<PgPool>,
     Json(payload): Json<AuthRequest>,
-) -> Result<Response, (StatusCode, String)> {
+) -> Result<Response, ApiError> {
     // 1️⃣ Validate input
     if payload.username.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Username should not be empty".into(),
-        ));
+        return Err(ApiError::BadRequest("Username should not be empty".into()));
     }
 
     if payload.password.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Password should not be empty".into(),
-        ));
+        return Err(ApiError::BadRequest("Password should not be empty".into()));
     }
     // need to write query to get the user from
 
@@ -78,41 +66,25 @@ pub async fn login(
     )
     .fetch_optional(&state)
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Database error: {}", e),
-        )
-    })?;
+    .map_err(|_| ApiError::InternServerError)?;
 
     let user = match user {
         Some(u) => u,
         None => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "Invalid username or password".into(),
-            ));
+            return Err(ApiError::Unauthorized);
         }
     };
 
     // need to write function to compare the password
 
-    let pass_valid = verify(&payload.password, &user.password_hash).map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Something went wrong!".into(),
-        )
-    })?;
+    let pass_valid = verify(&payload.password, &user.password_hash).map_err(|_| ApiError::InternServerError)?;
 
     if !pass_valid {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Invalid username or passowrd".into(),
-        ));
+        return Err(ApiError::Unauthorized);
     };
 
     let token = generate_token(&payload.username, &user.id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|_| ApiError::InternServerError)?;
 
     // ✅ Build cookie
     let cookie = format!(
@@ -124,19 +96,14 @@ pub async fn login(
 
     response.headers_mut().insert(
         SET_COOKIE,
-        cookie.parse().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to set cookie".to_string(),
-            )
-        })?,
+        cookie.parse().map_err(|_| ApiError::InternServerError)?,
     );
 
     Ok(response)
 }
 pub async fn me(
     claims: Claims,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     Ok(Json(serde_json::json!({
         "id": claims.user_id,
         "username": claims.sub
